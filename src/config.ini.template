@@ -83,6 +83,8 @@ atomik_similarity_threshold =
 atomik_min_snr = 3.0
 # Model mode: highest zero-crossing rate still treated as speech (raise it if a hissy microphone hides quiet speech; 1.0 turns the check off).
 atomik_zcr_max = 0.20
+# Model mode: checks (out of the last 5, 0.1 s apart) that must reach the threshold before waking.
+atomik_confirmations = 2
 # Speech-to-text engine (independent of wake_word_processor — mix freely)
 #   Pi5: sherpa-onnx | fastrtc | silero | openai | external
 #   Pi4: sherpa-onnx | openai | external

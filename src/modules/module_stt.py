@@ -1599,6 +1599,10 @@ class STTManager:
             noise_floor=self._atomik_noise_floor,
         )
         detector.createModel()
+        if detector._mode != detector.MODE_TEMPLATE:
+            detector._confirmation_count = min(
+                max(int(CONFIG['STT'].get('atomik_confirmations', 2)), 1), 5
+            )
         if atomik_mode == 'model' and detector._mode == detector.MODE_TEMPLATE:
             # The ONNX model did not load and the detector fell back to the
             # recorded templates; a model probability is no cosine threshold.
@@ -1617,6 +1621,7 @@ class STTManager:
         if detector._mode != detector.MODE_TEMPLATE:
             gate_config["min_snr"] = round(float(detector._min_snr), 3)
             gate_config["zcr_max"] = round(float(detector.zcr_max), 3)
+            gate_config["confirmations"] = int(detector._confirmation_count)
         if gate_config != getattr(self, "_atomik_logged_config", None):
             self._atomik_logged_config = gate_config
             queue_message(

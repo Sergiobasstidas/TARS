@@ -416,6 +416,7 @@ def load_config():
             ),
             "atomik_min_snr": config.getfloat('STT', 'atomik_min_snr', fallback=3.0),
             "atomik_zcr_max": config.getfloat('STT', 'atomik_zcr_max', fallback=0.20),
+            "atomik_confirmations": config.getint('STT', 'atomik_confirmations', fallback=2),
             "vad_transcript_verify": config.get('STT', 'vad_transcript_verify', fallback='False'),
             "vad_presence_gate": config.get('STT', 'vad_presence_gate', fallback='off'),
             "vad_speaker_verify": config.get('STT', 'vad_speaker_verify', fallback='off'),

@@ -272,6 +272,7 @@ class FakeDetector:
         self._noise_floor = 0.005
         self._min_snr = 3.0
         self.zcr_max = 0.20
+        self._confirmation_count = 2
         self.vad = types.SimpleNamespace(energy_threshold=0.008)
         self.buffer = deque()
         self.last_detection_audio = np.zeros(SR, dtype=np.float32)
@@ -347,8 +348,22 @@ class WakeLoopWiringTests(unittest.TestCase):
 
         self.assertEqual(self.logged("WAKE_CONFIG"), [{
             "engine": "atomik-model", "threshold": 0.85, "energy": 0.003,
-            "min_snr": 1.5, "zcr_max": 0.47,
+            "min_snr": 1.5, "zcr_max": 0.47, "confirmations": 2,
         }])
+
+    def test_confirmations_come_from_config_in_model_mode_only(self):
+        self.namespace["CONFIG"] = stt_config(atomik_confirmations=1)
+        self.detect(self.manager)
+        self.assertEqual(FakeDetector.instances[-1]._confirmation_count, 1)
+
+        self.namespace["CONFIG"] = stt_config(atomik_confirmations=9)
+        self.detect(self.manager)
+        self.assertEqual(FakeDetector.instances[-1]._confirmation_count, 5)
+
+        FakeDetector.fall_back_to_templates = True
+        self.namespace["CONFIG"] = stt_config(atomik_confirmations=1)
+        self.detect(self.manager)
+        self.assertEqual(FakeDetector.instances[-1]._confirmation_count, 2)
 
     def test_template_fallback_warns_and_uses_template_threshold(self):
         FakeDetector.fall_back_to_templates = True
