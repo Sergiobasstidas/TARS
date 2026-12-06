@@ -95,6 +95,8 @@ if CAPABILITIES is None or (CAPABILITIES.allowed_stt and "sherpa-onnx" in CAPABI
 # Pre-compiled regex for stripping SenseVoice tags (language: <|en|>, emotion: <|HAPPY|>, event: <|Speech|>, etc.)
 _SENSEVOICE_TAG_RE = re.compile(r'<\|[A-Za-z]+\|>')
 _NON_ALNUM_RE = re.compile(r'[^\w]')
+# Letters of Latin-script languages; a Spanish or English turn must contain one.
+_LATIN_ALNUM_RE = re.compile(r'[0-9A-Za-z\u00C0-\u024F]')
 _NON_ALNUM_SPACE_RE = re.compile(r'[^a-zA-Z0-9\s]')
 
 # Suppress parallelism warnings
@@ -781,6 +783,16 @@ class STTManager:
         """
         if not self._is_meaningful_text(text):
             queue_message(f"INFO: STT filtered non-speech noise: '{text}'")
+            return None
+        # A short or unclear turn can come back in another script despite the
+        # language hint (e.g. the wake word repeated); it is not a request.
+        language = str(CONFIG['STT'].get('language', '')).strip().lower()
+        if language in ("spanish", "español", "english") and not _LATIN_ALNUM_RE.search(text):
+            queue_message(f"INFO: STT filtered transcript in another script: '{text}'")
+            return None
+        wake_word = _NON_ALNUM_RE.sub('', str(self.WAKE_WORD)).lower()
+        if wake_word and _NON_ALNUM_RE.sub('', text).lower() == wake_word:
+            queue_message(f"INFO: STT filtered a turn holding only the wake word: '{text}'")
             return None
 
         # Submit audio for speaker ID before the utterance callback blocks
