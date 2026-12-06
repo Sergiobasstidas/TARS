@@ -46,13 +46,18 @@ OVERRIDES = {
         "language": "spanish",
         "wake_word": "enzo",
         "wake_word_processor": "atomik",
-        "atomik_mode": "template",
+        # Trained detector: src/tts/enzo.onnx is copied to the Pi separately
+        # (it is not kept in the repository). Without it the recorded
+        # templates are used and a warning is logged.
+        "atomik_mode": "model",
         "vad_transcript_verify": "False",
         "vad_speaker_verify": "off",
         "vad_presence_gate": "off",
         "sensitivity": "8",
         "atomik_energy_threshold": "0.003",
-        "atomik_similarity_threshold": "0.55",
+        "atomik_similarity_threshold": "0.8",
+        "atomik_min_snr": "1.2",
+        "atomik_zcr_max": "0.47",
         "stt_processor": "openai",
         "openai_stt_model": "gpt-4o-mini-transcribe",
         "use_indicators": "True",
