@@ -77,8 +77,12 @@ vad_presence_gate = off
 sensitivity = 7
 # Minimum normalized RMS required before Atomik compares a wake-word template.
 atomik_energy_threshold = 0.008
-# Optional explicit template similarity threshold (blank = derive from sensitivity).
+# Optional explicit detection threshold: template similarity, or model probability in model mode (blank = derive from sensitivity).
 atomik_similarity_threshold =
+# Model mode: minimum ratio between a window's level and the learned background level.
+atomik_min_snr = 3.0
+# Model mode: highest zero-crossing rate still treated as speech (raise it if a hissy microphone hides quiet speech; 1.0 turns the check off).
+atomik_zcr_max = 0.20
 # Speech-to-text engine (independent of wake_word_processor — mix freely)
 #   Pi5: sherpa-onnx | fastrtc | silero | openai | external
 #   Pi4: sherpa-onnx | openai | external

@@ -253,6 +253,10 @@ class STTManager:
         # Last recorded audio for speaker ID (set by transcription backends)
         self._last_audio_float32 = None
         self._pending_wake_trace = {"engine": "unknown"}
+        # Atomik background-noise estimate, kept across wake cycles.
+        self._atomik_noise_floor = None
+        # Last Atomik settings written to the log (WAKE_CONFIG).
+        self._atomik_logged_config = None
 
         # Cache progress bar, webui port, and character name so they aren't recreated per frame
         self._progress_bar_funcs = None
@@ -1547,9 +1551,14 @@ class STTManager:
 
     def _detect_wake_word_atomik(self) -> bool:
         sensitivity = float(CONFIG["STT"]["sensitivity"])
-        norm = (sensitivity - 1) / 9
+        norm = min(max((sensitivity - 1) / 9, 0.0), 1.0)
         atomik_mode = CONFIG['STT'].get('atomik_mode', 'auto').strip().lower()
         mode = None if atomik_mode == 'auto' else atomik_mode
+
+        # Template mode: cosine similarity scores range ~0.4-0.9
+        # Higher sensitivity = lower threshold = easier to trigger
+        # sens 1 → 0.70, sens 5 → 0.55, sens 10 → 0.40
+        template_threshold = round(max(0.35, min(0.70 - norm ** 1.3 * 0.35, 0.70)), 2)
 
         configured_threshold = str(
             CONFIG['STT'].get('atomik_similarity_threshold', '')
@@ -1557,11 +1566,7 @@ class STTManager:
         if configured_threshold:
             threshold = max(0.0, min(float(configured_threshold), 1.0))
         elif atomik_mode == 'template':
-            # Template mode: cosine similarity scores range ~0.4-0.9
-            # Higher sensitivity = lower threshold = easier to trigger
-            # sens 1 → 0.70, sens 5 → 0.55, sens 10 → 0.40
-            curve = norm ** 1.3
-            threshold = round(max(0.35, min(0.70 - curve * 0.35, 0.70)), 2)
+            threshold = template_threshold
         else:
             # Model mode: CNN/ONNX outputs 0-1 probability
             # sens 1 → 0.80, sens 5 → 0.68, sens 10 → 0.40
@@ -1575,18 +1580,62 @@ class STTManager:
             transcript_verify_fn = self._build_transcript_verify_fn()
 
         detector = WakeWordSystem(self.WAKE_WORD, self.MODEL_RATE, threshold, debug=self.DEBUG, mode=mode)
-        detector.vad.energy_threshold = float(
-            CONFIG['STT'].get('atomik_energy_threshold', 0.008)
+        detector.configure_gates(
+            energy_threshold=CONFIG['STT'].get('atomik_energy_threshold', 0.008),
+            min_snr=CONFIG['STT'].get('atomik_min_snr', 3.0),
+            zcr_max=CONFIG['STT'].get('atomik_zcr_max', 0.20),
+            noise_floor=self._atomik_noise_floor,
         )
         detector.createModel()
+        if atomik_mode == 'model' and detector._mode == detector.MODE_TEMPLATE:
+            # The ONNX model did not load and the detector fell back to the
+            # recorded templates; a model probability is no cosine threshold.
+            detector.threshold = template_threshold
+            queue_message(
+                "WARNING: Atomik wake model not loaded; using recorded templates "
+                f"(threshold {template_threshold:.2f})."
+            )
+        # Model mode may raise the threshold while loading; log the one in use.
+        threshold = detector.threshold
+        gate_config = {
+            "engine": "atomik-template" if detector._mode == detector.MODE_TEMPLATE else "atomik-model",
+            "threshold": round(float(threshold), 3),
+            "energy": round(float(detector.vad.energy_threshold), 5),
+        }
+        if detector._mode != detector.MODE_TEMPLATE:
+            gate_config["min_snr"] = round(float(detector._min_snr), 3)
+            gate_config["zcr_max"] = round(float(detector.zcr_max), 3)
+        if gate_config != getattr(self, "_atomik_logged_config", None):
+            self._atomik_logged_config = gate_config
+            queue_message(
+                "WAKE_CONFIG: "
+                + json.dumps(gate_config, ensure_ascii=False, separators=(",", ":"))
+            )
         # Wait for TTS to finish before entering blocking wake word listener
         while is_tts_playing():
             time.sleep(0.05)
         last_probe_log = [0.0]
+        last_stats_log = [time.monotonic()]
+
+        def _log_gate_stats(now, force=False):
+            """Every 30 s and after each wake, summarize where windows with sound ended."""
+            if detector._mode == detector.MODE_TEMPLATE:
+                return
+            if not force and now - last_stats_log[0] < 30.0:
+                return
+            last_stats_log[0] = now
+            stats = detector.pop_gate_stats()
+            if stats["max_rms"] < detector.vad.energy_threshold:
+                return
+            queue_message(
+                "WAKE_STATS: "
+                + json.dumps(stats, ensure_ascii=False, separators=(",", ":"))
+            )
 
         def _log_score_probe(detected, score, metrics):
             """Rate-limited score telemetry; never stores microphone audio."""
             now = time.monotonic()
+            _log_gate_stats(now)
             if detected or score < max(0.10, threshold * 0.5):
                 return
             if now - last_probe_log[0] < 2.0:
@@ -1609,6 +1658,8 @@ class STTManager:
 
         while True:
             detector.listenForWakeWord(score_callback=_log_score_probe)
+            _log_gate_stats(time.monotonic(), force=True)
+            self._atomik_noise_floor = detector._noise_floor
             audio_window = detector.last_detection_audio
             if audio_window is None:
                 audio_window = np.array(

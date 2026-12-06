@@ -17,7 +17,7 @@ requires a separate written license from Charles-Olivier Dion (AtomikSpace).
 This license applies only to this file and does not override licenses of other files in the repository.
 """
 import numpy as np
-from collections import deque
+from collections import Counter, deque
 import pickle
 import os
 import time
@@ -462,6 +462,12 @@ class WakeWordSystem:
         self._noise_floor = 0.005  # initial estimate
         self._noise_alpha = 0.02   # slow adaptation rate
         self._min_snr = 3.0        # minimum signal-to-noise ratio to consider
+        # Model mode: zero-crossing ceiling for _is_speech_like (rejects hiss).
+        self.zcr_max = 0.20
+        # Model-mode telemetry: where each checked window ended (pop_gate_stats).
+        self.gate_counts = Counter()
+        self.gate_max_rms = 0.0
+        self.gate_max_score = 0.0
         # Template mode (original cosine similarity)
         self.templates = []
         # Mode: auto-detect if not specified
@@ -731,6 +737,51 @@ class WakeWordSystem:
 
     # --- Detection ---
 
+    def configure_gates(self, energy_threshold=None, min_snr=None, zcr_max=None, noise_floor=None):
+        """Apply the gate settings before listening.
+
+        energy_threshold applies in both modes; min_snr, zcr_max and the noise
+        floor only in model mode (template mode keeps its fixed ZCR ceiling).
+        noise_floor carries the background estimate over from an earlier
+        detector, so a new wake cycle does not start again from a guess and
+        block quiet speech while it re-learns the room.
+        """
+        if energy_threshold is not None:
+            self.vad.energy_threshold = max(0.0, float(energy_threshold))
+        if min_snr is not None:
+            self._min_snr = max(0.0, float(min_snr))
+        if zcr_max is not None:
+            # 1.0 is above any possible rate, so it switches the ceiling off.
+            self.zcr_max = min(max(float(zcr_max), 0.002), 1.0)
+        if noise_floor is not None and float(noise_floor) > 0:
+            self._noise_floor = float(noise_floor)
+        else:
+            # Nothing learned yet: start where the SNR gate cannot reject a
+            # window that already passed the energy gate.
+            self._noise_floor = min(
+                self._noise_floor, self.vad.energy_threshold / max(self._min_snr, 1.0)
+            )
+        # The floor only learns from windows below the energy gate, so it can
+        # never settle above that gate; starting higher only delays detection.
+        self._noise_floor = min(self._noise_floor, self.vad.energy_threshold)
+
+    def pop_gate_stats(self):
+        """Return and reset the model-mode counters (telemetry only).
+
+        Each checked window is counted once, under the gate that stopped it
+        (energy, snr, crest, speech_band, low_band), "model" when the model
+        scored it without a confirmed match, "speech_like" when a confirmed
+        match failed the speech check, or "woke" when it woke the assistant.
+        """
+        stats = dict(self.gate_counts)
+        stats["max_rms"] = round(float(self.gate_max_rms), 5)
+        stats["max_score"] = round(float(self.gate_max_score), 3)
+        stats["noise_floor"] = round(float(self._noise_floor), 5)
+        self.gate_counts.clear()
+        self.gate_max_rms = 0.0
+        self.gate_max_score = 0.0
+        return stats
+
     def listenForWakeWord(self, score_callback=None):
         detected_flag = False
 
@@ -770,14 +821,17 @@ class WakeWordSystem:
 
         # --- Gate 1: Energy gate ---
         rms = np.sqrt(np.mean(audio_window ** 2))
+        self.gate_max_rms = max(self.gate_max_rms, float(rms))
         if rms < self.vad.energy_threshold:
             # Update noise floor from quiet frames
             self._noise_floor = (1 - self._noise_alpha) * self._noise_floor + self._noise_alpha * rms
+            self.gate_counts["energy"] += 1
             return False, 0.0
 
         # --- Gate 2: Adaptive SNR gate ---
         snr = rms / (self._noise_floor + 1e-8)
         if snr < self._min_snr:
+            self.gate_counts["snr"] += 1
             return False, 0.0
 
         # --- Gate 3: Crest factor — reject transient bangs/clicks ---
@@ -789,8 +843,11 @@ class WakeWordSystem:
             "peak": float(peak),
             "crest": float(crest),
             "snr": float(snr),
+            "noise_floor": float(self._noise_floor),
+            "zcr": float(self._zero_crossing_rate(audio_window)),
         }
         if crest > 15:  # bangs/clicks typically > 15, speech < 10
+            self.gate_counts["crest"] += 1
             return False, 0.0
 
         # --- Gate 4: Spectral speech gate ---
@@ -801,12 +858,14 @@ class WakeWordSystem:
         total_band = np.sum(fft_mag) + 1e-8
         speech_ratio = speech_band / total_band
         if speech_ratio < 0.30:
+            self.gate_counts["speech_band"] += 1
             return False, 0.0
 
         # --- Gate 5: Sub-300Hz ratio — reject low rumbles/thuds ---
         low_band = np.sum(fft_mag[freqs < 300])
         low_ratio = low_band / total_band
         if low_ratio > 0.60:  # rumbles/thuds have >60% energy below 300Hz
+            self.gate_counts["low_band"] += 1
             return False, 0.0
 
         # Extract features
@@ -834,6 +893,7 @@ class WakeWordSystem:
                         if score >= self.threshold:
                             break
         self.last_score = float(score)
+        self.gate_max_score = max(self.gate_max_score, float(score))
 
         # Confirmation window
         self._recent_scores.append(score)
@@ -846,12 +906,14 @@ class WakeWordSystem:
             print(f"\r  [atomik] {bar} {score:.3f}/{self.threshold:.3f} [{above_count}/{self._confirmation_count}]   ", end="", flush=True)
 
         if above_count >= self._confirmation_count:
-            if not self._is_speech_like(audio_window):
+            if not self._is_speech_like(audio_window, self.zcr_max):
+                self.gate_counts["speech_like"] += 1
                 if self.debug:
                     print(f"\r  [atomik] rejected: not speech-like                                    ", flush=True)
                 self._recent_scores.clear()
                 return False, score
 
+            self.gate_counts["woke"] += 1
             self.last_detection_time = time.time()
             self.last_detection_audio = audio_window.copy()
             self._recent_scores.clear()
@@ -859,17 +921,25 @@ class WakeWordSystem:
                 print(f"\r  [atomik] >>> WAKE WORD DETECTED ({score:.3f}) <<<                        ", flush=True)
             return True, score
 
+        self.gate_counts["model"] += 1
         return False, score
 
-    def _is_speech_like(self, audio):
+    @staticmethod
+    def _zero_crossing_rate(audio):
+        # Returns a NumPy scalar so the gate compares at the audio's precision.
+        signs = np.sign(audio)
+        signs[signs == 0] = 1
+        return np.sum(np.abs(np.diff(signs))) / (2.0 * len(audio))
+
+    def _is_speech_like(self, audio, zcr_max=0.20):
         """Check if audio has speech-like characteristics vs pure noise/transients.
         Uses zero-crossing rate, energy dynamics, and syllable counting."""
         try:
-            # 1. Zero-crossing rate — speech has moderate ZCR
-            signs = np.sign(audio)
-            signs[signs == 0] = 1
-            zcr = np.sum(np.abs(np.diff(signs))) / (2.0 * len(audio))
-            if zcr > 0.20 or zcr < 0.002:
+            # 1. Zero-crossing rate — speech has moderate ZCR.  A quiet voice
+            # over a hissy microphone inherits the hiss's high ZCR, so model
+            # mode passes its configurable ceiling (atomik_zcr_max).
+            zcr = self._zero_crossing_rate(audio)
+            if zcr > zcr_max or zcr < 0.002:
                 return False
 
             # 2. Energy envelope analysis
