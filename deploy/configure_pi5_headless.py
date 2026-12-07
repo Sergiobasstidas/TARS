@@ -59,6 +59,7 @@ OVERRIDES = {
         "atomik_min_snr": "1.2",
         "atomik_zcr_max": "0.47",
         "atomik_confirmations": "1",
+        "wake_phrase_words": "estas, me escuchas, me oyes",
         "stt_processor": "openai",
         "openai_stt_model": "gpt-4o-mini-transcribe",
         "use_indicators": "True",

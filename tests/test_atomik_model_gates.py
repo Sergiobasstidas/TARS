@@ -253,6 +253,8 @@ def stt_manager():
         _atomik_noise_floor=None, _atomik_logged_config=None,
         _run_wake_gates=lambda audio, transcript_verify_fn=None: True,
         _handle_wake_detected=mock.Mock(),
+        _wake_phrase_words=lambda: (),
+        _verify_wake_phrase=mock.Mock(return_value=True),
     )
 
 
@@ -364,6 +366,26 @@ class WakeLoopWiringTests(unittest.TestCase):
         self.namespace["CONFIG"] = stt_config(atomik_confirmations=1)
         self.detect(self.manager)
         self.assertEqual(FakeDetector.instances[-1]._confirmation_count, 2)
+
+    def test_phrase_check_runs_only_when_configured(self):
+        self.detect(self.manager)
+        self.manager._verify_wake_phrase.assert_not_called()
+
+        self.manager._wake_phrase_words = lambda: ("estas", "me escuchas")
+        self.detect(self.manager)
+        self.manager._verify_wake_phrase.assert_called_once_with(
+            FakeDetector.instances[-1], ("estas", "me escuchas"))
+        self.assertEqual(self.logged("WAKE_CONFIG")[-1]["phrase_words"], ["estas", "me escuchas"])
+
+    def test_missing_phrase_keeps_listening_without_the_beep(self):
+        self.manager._wake_phrase_words = lambda: ("estas",)
+        self.manager._verify_wake_phrase = mock.Mock(side_effect=[False, False, True])
+
+        self.assertTrue(self.detect(self.manager))
+
+        self.assertEqual(self.manager._verify_wake_phrase.call_count, 3)
+        self.assertEqual(len(self.logged("WAKE_REJECTED")), 2)
+        self.manager._handle_wake_detected.assert_called_once()
 
     def test_template_fallback_warns_and_uses_template_threshold(self):
         FakeDetector.fall_back_to_templates = True

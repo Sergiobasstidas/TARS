@@ -85,6 +85,10 @@ atomik_min_snr = 3.0
 atomik_zcr_max = 0.20
 # Model mode: checks (out of the last 5, 0.1 s apart) that must reach the threshold before waking.
 atomik_confirmations = 2
+# Atomik: words that must follow the wake word before waking, comma-separated
+# (e.g. "estas, estas ahi, me escuchas, me oyes"). The phrase is transcribed with
+# the STT engine and only then the wake beep plays. Blank = wake on the name alone.
+wake_phrase_words =
 # Speech-to-text engine (independent of wake_word_processor — mix freely)
 #   Pi5: sherpa-onnx | fastrtc | silero | openai | external
 #   Pi4: sherpa-onnx | openai | external

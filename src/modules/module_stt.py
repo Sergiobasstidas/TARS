@@ -19,6 +19,7 @@ import wave
 import json
 import sys
 import tempfile
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor, Future
 from difflib import SequenceMatcher
 from io import BytesIO
@@ -1591,6 +1592,9 @@ class STTManager:
         if stt_cfg.get('vad_transcript_verify', 'False').strip() == 'True':
             transcript_verify_fn = self._build_transcript_verify_fn()
 
+        # Optional follow-up phrase ("Enzo, ¿estás?") checked before waking.
+        phrase_words = self._wake_phrase_words()
+
         detector = WakeWordSystem(self.WAKE_WORD, self.MODEL_RATE, threshold, debug=self.DEBUG, mode=mode)
         detector.configure_gates(
             energy_threshold=CONFIG['STT'].get('atomik_energy_threshold', 0.008),
@@ -1622,6 +1626,8 @@ class STTManager:
             gate_config["min_snr"] = round(float(detector._min_snr), 3)
             gate_config["zcr_max"] = round(float(detector.zcr_max), 3)
             gate_config["confirmations"] = int(detector._confirmation_count)
+        if phrase_words:
+            gate_config["phrase_words"] = list(phrase_words)
         if gate_config != getattr(self, "_atomik_logged_config", None):
             self._atomik_logged_config = gate_config
             queue_message(
@@ -1697,6 +1703,12 @@ class STTManager:
                 + json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))
             )
             if self._run_wake_gates(audio_window, transcript_verify_fn=transcript_verify_fn):
+                if phrase_words and not self._verify_wake_phrase(detector, phrase_words):
+                    queue_message(
+                        "WAKE_REJECTED: "
+                        + json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))
+                    )
+                    continue
                 self._pending_wake_trace = candidate
                 self._handle_wake_detected()
                 return True
@@ -1704,6 +1716,98 @@ class STTManager:
                 "WAKE_REJECTED: "
                 + json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))
             )
+
+    # === Wake Phrase Check ===
+
+    @staticmethod
+    def _normalize_phrase_text(text: str) -> str:
+        """Lowercase, drop accents and punctuation: '¿Estás ahí?' -> 'estas ahi'."""
+        decomposed = unicodedata.normalize('NFKD', str(text or '').lower())
+        plain = ''.join(ch for ch in decomposed if not unicodedata.combining(ch))
+        return ' '.join(re.sub(r'[^\w\s]', ' ', plain).split())
+
+    def _wake_phrase_words(self):
+        """Configured follow-up words, normalized; empty tuple turns the check off."""
+        raw = str(CONFIG['STT'].get('wake_phrase_words', '') or '')
+        words = []
+        for part in raw.split(','):
+            norm = self._normalize_phrase_text(part)
+            if norm and norm not in words:
+                words.append(norm)
+        return tuple(words)
+
+    @classmethod
+    def _phrase_matches(cls, text: str, phrase_words) -> bool:
+        """True when any configured word or phrase appears as whole words in text."""
+        padded = f" {cls._normalize_phrase_text(text)} "
+        return any(f" {word} " in padded for word in phrase_words)
+
+    def _record_wake_phrase_tail(self, noise_floor: float) -> np.ndarray:
+        """Record what follows the wake word: up to 2.5 s, ending after 0.6 s of quiet."""
+        chunk = int(self.MODEL_RATE * 0.1)
+        speech_level = max(float(noise_floor) * 2.5, 0.004)
+        parts, heard, quiet = [], False, 0
+        with ResamplingInputStream(dtype="float32") as mic:
+            for _ in range(25):
+                if self.shutdown_event.is_set() or self.is_paused():
+                    break
+                data, _ = mic.read(chunk)
+                data = np.asarray(data, dtype=np.float32).flatten()
+                parts.append(data)
+                level = float(np.sqrt(np.mean(data.astype(np.float64) ** 2))) if data.size else 0.0
+                if level >= speech_level:
+                    heard, quiet = True, 0
+                else:
+                    quiet += 1
+                    if (heard and quiet >= 6) or (not heard and quiet >= 12):
+                        break
+        return np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)
+
+    def _transcribe_wake_clip(self, audio_float32: np.ndarray):
+        """Transcribe a short clip with the configured engine; None when it fails."""
+        if audio_float32 is None or audio_float32.size == 0:
+            return None
+        if self.config['STT'].get('stt_processor', '') == 'openai':
+            language_code = {
+                "spanish": "es", "español": "es", "english": "en", "anglais": "en",
+            }.get(str(CONFIG['STT'].get('language', '')).strip().lower())
+            pcm = (np.clip(audio_float32, -1.0, 1.0) * 32767).astype(np.int16)
+            buf = self._chunks_to_wav_buffer([pcm], self.MODEL_RATE)
+            request = {
+                "model": CONFIG['STT'].get('openai_stt_model', 'whisper-1'),
+                "file": ("wake.wav", buf.getvalue(), "audio/wav"),
+                "response_format": "json",
+            }
+            if language_code:
+                request["language"] = language_code
+            client = OpenAI(api_key=CONFIG["TTS"]["openai_api_key"], timeout=6.0)
+            response = client.audio.transcriptions.create(**request)
+            return (getattr(response, 'text', '') or '').strip() or None
+        verify_fn = self._build_transcript_verify_fn()
+        return verify_fn(audio_float32, self.MODEL_RATE) if verify_fn else None
+
+    def _verify_wake_phrase(self, detector, phrase_words) -> bool:
+        """Wake only if the follow-up phrase ("¿estás?", "¿me escuchas?") was said.
+
+        Joins the last 1.5 s heard by the detector with what comes next, so a
+        phrase said in one breath with the wake word is not cut off.
+        """
+        try:
+            before = np.array(
+                list(detector.buffer)[-int(self.MODEL_RATE * 1.5):], dtype=np.float32
+            )
+            after = self._record_wake_phrase_tail(detector._noise_floor)
+            text = self._transcribe_wake_clip(np.concatenate([before, after]))
+        except Exception as e:
+            queue_message(f"WARNING: Wake phrase check failed: {type(e).__name__}")
+            return False
+        accepted = bool(text) and self._phrase_matches(text, phrase_words)
+        queue_message(
+            "WAKE_PHRASE: "
+            + json.dumps({"accepted": accepted, "text": text or ""},
+                         ensure_ascii=False, separators=(",", ":"))
+        )
+        return accepted
 
     def _detect_wake_word_sherpa_onnx(self) -> bool:
         """Detect wake word using sherpa-onnx with a pre-allocated circular buffer."""
